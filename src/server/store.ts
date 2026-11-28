@@ -9,7 +9,7 @@ export interface UserRow {
   id: number;
   telegram_id: number | null;
   name: string;
-  allowed: number;
+  blocked: number;
   created_at: number;
 }
 
@@ -55,15 +55,12 @@ CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY,
   telegram_id INTEGER UNIQUE,
   name TEXT NOT NULL,
-  allowed INTEGER NOT NULL DEFAULT 0,
+  blocked INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS invites (
-  code TEXT PRIMARY KEY,
-  created_by INTEGER NOT NULL,
-  created_at INTEGER NOT NULL,
-  used_by INTEGER,
-  used_at INTEGER
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS pair_codes (
   code TEXT PRIMARY KEY,
@@ -124,23 +121,57 @@ function hashToken(token: string): string {
 
 const PAIR_CODE_TTL_MS = 10 * 60 * 1000;
 
+// A user's oldest companion is dropped when they pair more than this many.
+const MAX_DEVICES_PER_USER = 5;
+
 export class Store {
   readonly db: Database;
+  // True when this start created the database file instead of opening an existing one.
+  readonly isNew: boolean;
 
   constructor(path: string) {
     this.db = new Database(path, { create: true, strict: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
+    this.isNew = !this.tables().has("users");
     this.db.exec(SCHEMA);
     this.migrate();
+    this.db
+      .query("INSERT OR IGNORE INTO meta (key, value) SELECT 'created_at', CAST(COALESCE(MIN(created_at), ?) AS TEXT) FROM users")
+      .run(Date.now());
+  }
+
+  private tables(): Set<string> {
+    return new Set(
+      this.db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name),
+    );
+  }
+
+  private columns(table: string): Set<string> {
+    return new Set(
+      this.db.query<{ name: string }, [string]>("SELECT name FROM pragma_table_info(?)").all(table).map((c) => c.name),
+    );
   }
 
   // Columns added after the first release, for databases created before them.
   private migrate(): void {
-    const columns = new Set(
-      this.db.query<{ name: string }, []>("SELECT name FROM pragma_table_info('items')").all().map((c) => c.name),
-    );
-    if (!columns.has("offer")) this.db.exec("ALTER TABLE items ADD COLUMN offer TEXT");
+    if (!this.columns("items").has("offer")) this.db.exec("ALTER TABLE items ADD COLUMN offer TEXT");
+    if (!this.columns("users").has("blocked")) {
+      this.db.exec("ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0");
+      // From the invite-only days: someone who used an invite and has no access was revoked, so they
+      // stay out. Everyone else without access simply never had an invite.
+      if (this.tables().has("invites")) {
+        this.db.exec(
+          "UPDATE users SET blocked = 1 WHERE allowed = 0 AND id IN (SELECT used_by FROM invites WHERE used_by IS NOT NULL)",
+        );
+      }
+    }
+  }
+
+  // When this database was created (or its first user appeared, for databases from before that was recorded).
+  createdAt(): Date {
+    const row = this.db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'created_at'").get();
+    return new Date(Number(row?.value ?? Date.now()));
   }
 
   close(): void {
@@ -171,29 +202,26 @@ export class Store {
     return row;
   }
 
-  setAllowed(userId: number, allowed: boolean): void {
-    this.db.query("UPDATE users SET allowed = ? WHERE id = ?").run(allowed ? 1 : 0, userId);
+  setBlocked(userId: number, blocked: boolean): void {
+    this.db.query("UPDATE users SET blocked = ? WHERE id = ?").run(blocked ? 1 : 0, userId);
   }
 
-  allowedUsers(): UserRow[] {
-    return this.db.query<UserRow, []>("SELECT * FROM users WHERE allowed = 1 ORDER BY id").all();
+  userCounts(): { total: number; blocked: number } {
+    const row = this.db
+      .query<{ total: number; blocked: number }, []>("SELECT COUNT(*) AS total, COALESCE(SUM(blocked), 0) AS blocked FROM users")
+      .get();
+    return row ?? { total: 0, blocked: 0 };
   }
 
-  // Invites
-
-  createInvite(createdBy: number): string {
-    const code = `inv${randomCode(12)}`;
-    this.db
-      .query("INSERT INTO invites (code, created_by, created_at) VALUES (?, ?, ?)")
-      .run(code, createdBy, Date.now());
-    return code;
+  newestUsers(limit: number): UserRow[] {
+    return this.db.query<UserRow, [number]>("SELECT * FROM users ORDER BY id DESC LIMIT ?").all(limit);
   }
 
-  useInvite(code: string, userId: number): boolean {
-    const res = this.db
-      .query("UPDATE invites SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL")
-      .run(userId, Date.now(), code);
-    return res.changes === 1;
+  itemCountSince(userId: number, since: number): number {
+    const row = this.db
+      .query<{ n: number }, [number, number]>("SELECT COUNT(*) AS n FROM items WHERE user_id = ? AND created_at >= ?")
+      .get(userId, since);
+    return row?.n ?? 0;
   }
 
   // Companion pairing
@@ -222,6 +250,9 @@ export class Store {
     this.db
       .query("INSERT INTO devices (user_id, name, token_hash, created_at) VALUES (?, ?, ?, ?)")
       .run(userId, name, hashToken(token), Date.now());
+    this.db
+      .query("DELETE FROM devices WHERE user_id = ? AND id NOT IN (SELECT id FROM devices WHERE user_id = ? ORDER BY id DESC LIMIT ?)")
+      .run(userId, userId, MAX_DEVICES_PER_USER);
     return token;
   }
 

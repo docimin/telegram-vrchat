@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { GrammyError } from "grammy";
-import { pollWithConflictGrace } from "../src/server/polling.ts";
+import { TelegramPoller } from "../src/server/polling.ts";
 
 function conflict(): GrammyError {
   return new GrammyError(
@@ -11,54 +11,66 @@ function conflict(): GrammyError {
   );
 }
 
-function options(graceMs: number, stopping = () => false) {
-  const events = { conflicts: 0 };
-  return {
-    events,
-    opts: { graceMs, retryMs: () => 5, isStopping: stopping, onConflict: () => events.conflicts++ },
-  };
+function setup(reminderMs = 10_000) {
+  const log: string[] = [];
+  const state = { stopping: false };
+  const poller = new TelegramPoller({
+    retryMs: () => 2,
+    reminderMs,
+    isStopping: () => state.stopping,
+    onConflict: () => log.push("conflict"),
+    onStillConflicting: () => log.push("still"),
+    onTookOver: () => log.push("took over"),
+  });
+  return { log, state, poller };
 }
 
-describe("polling through a 409 conflict", () => {
-  test("keeps retrying while the other copy goes away, then polls normally", async () => {
+describe("telegram poller", () => {
+  test("announces the conflict once and says when it took over", async () => {
+    const { log, poller } = setup();
     let calls = 0;
-    const { events, opts } = options(1_000);
-    await pollWithConflictGrace(async () => {
+    await poller.run(async () => {
+      if (++calls <= 3) throw conflict();
+      expect(log).toEqual(["conflict"]);
+      poller.polled();
+      poller.polled();
+    });
+    expect(log).toEqual(["conflict", "took over"]);
+  });
+
+  test("a later conflict is announced again", async () => {
+    const { log, poller } = setup();
+    let calls = 0;
+    await poller.run(async () => {
       calls++;
-      if (calls <= 3) throw conflict();
-    }, opts);
-    expect(calls).toBe(4);
-    expect(events.conflicts).toBe(1);
+      if (calls === 1) throw conflict();
+      poller.polled();
+      if (calls === 2) throw conflict();
+    });
+    expect(log).toEqual(["conflict", "took over", "conflict", "took over"]);
   });
 
-  test("gives up with the 409 when the conflict outlasts the grace period", async () => {
+  test("never gives up on a conflict and reminds while it lasts", async () => {
+    const { log, state, poller } = setup(10);
     let calls = 0;
-    const { opts } = options(60);
-    const started = Date.now();
-    await expect(
-      pollWithConflictGrace(async () => {
-        calls++;
-        throw conflict();
-      }, opts),
-    ).rejects.toBeInstanceOf(GrammyError);
-    expect(Date.now() - started).toBeGreaterThanOrEqual(60);
-    expect(calls).toBeGreaterThan(1);
+    await poller.run(async () => {
+      if (++calls === 60) state.stopping = true;
+      throw conflict();
+    });
+    expect(calls).toBe(60);
+    expect(log[0]).toBe("conflict");
+    expect(log).toContain("still");
+    expect(log).not.toContain("took over");
   });
 
-  test("other errors are not retried, and stopping ends quietly", async () => {
-    const { opts } = options(1_000);
+  test("stays silent without a conflict, and other errors are passed on", async () => {
+    const { log, poller } = setup();
+    await poller.run(async () => poller.polled());
+    expect(log).toEqual([]);
     await expect(
-      pollWithConflictGrace(async () => {
+      poller.run(async () => {
         throw new Error("boom");
-      }, opts),
+      }),
     ).rejects.toThrow("boom");
-
-    let stopping = false;
-    const quiet = options(1_000, () => stopping);
-    await pollWithConflictGrace(async () => {
-      stopping = true;
-      throw conflict();
-    }, quiet.opts);
-    expect(quiet.events.conflicts).toBe(0);
   });
 });

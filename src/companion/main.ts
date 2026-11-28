@@ -184,6 +184,40 @@ function isPairingError(err: unknown): boolean {
   return err instanceof ServerError && (err.status === 401 || err.status === 403);
 }
 
+function serverFor(config: Paired): ServerClient {
+  return new ServerClient(config.server.url, config.server.token);
+}
+
+// The bot didn't accept this pairing. Make sure it isn't a hiccup while the bot restarts, then let
+// the user pair again right here; their VRChat login stays. Anything else ends with the error.
+async function recoverPairing(config: Paired, err: unknown): Promise<Paired> {
+  if (!(err instanceof ServerError) || err.status !== 401) throw err;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await sleep(3000);
+    try {
+      await serverFor(config).me();
+      return config;
+    } catch (again) {
+      if (!(again instanceof ServerError)) return config;
+      if (again.status >= 500) return config;
+      if (again.status !== 401) throw again;
+    }
+  }
+  if (!process.stdin.isTTY) {
+    throw new Error(`The bot doesn't know this computer anymore. Send /pair to the bot, then run ${commandName()} pair <link>`);
+  }
+  log("The bot doesn't know this computer anymore (it was unpaired, or the bot lost its data).");
+  console.log("Send /pair to the bot in Telegram to get a new link. You stay logged in to VRChat.");
+  for (;;) {
+    try {
+      return await pair(config);
+    } catch (failure) {
+      if (failure instanceof PromptCancelled) throw failure;
+      console.log(`That didn't work: ${errorText(failure)}`);
+    }
+  }
+}
+
 // Keep trying while the other side is down or unreachable; give up only on errors retrying can't fix.
 async function retrying<T>(
   what: string,
@@ -255,13 +289,16 @@ async function run(initial: CompanionConfig): Promise<void> {
   console.log(`VRChat upload companion ${VERSION}, made by Herr Coroni\n`);
   await offerUpdate(false);
   let config = await requirePaired(initial);
-  const server = new ServerClient(config.server.url, config.server.token);
+  let server = serverFor(config);
   let me: Awaited<ReturnType<ServerClient["me"]>>;
-  try {
-    me = await retrying(`the bot at ${config.server.url}`, () => server.me(), isPairingError, repairHint());
-  } catch (err) {
-    if (isPairingError(err)) throw new Error(`${errorText(err)}. Pair again with a new link from /pair.`);
-    throw err;
+  for (;;) {
+    try {
+      me = await retrying(`the bot at ${config.server.url}`, () => server.me(), isPairingError, repairHint());
+      break;
+    } catch (err) {
+      config = await recoverPairing(config, err);
+      server = serverFor(config);
+    }
   }
   log(`Connected to the bot as ${me.userName} (${me.queued} upload${me.queued === 1 ? "" : "s"} waiting).`);
   let { config: loggedIn, vrchat } = await ensureLoggedIn(config);
@@ -279,7 +316,10 @@ async function run(initial: CompanionConfig): Promise<void> {
       failures = 0;
     } catch (err) {
       if (isPairingError(err)) {
-        throw new Error(`${errorText(err)}. Pair again with a new link from /pair.`);
+        config = await recoverPairing(config, err);
+        server = serverFor(config);
+        vrchat = vrchatFor(config);
+        continue;
       }
       failures++;
       log(`Can't reach the bot at ${config.server.url} (${connectionProblem(err)}), retrying in ${Math.round(backoff / 1000)}s.`);

@@ -4,7 +4,7 @@ Made by **Herr Coroni**.
 
 A Telegram DM bot that turns images into VRChat **stickers**, **emoji**, **animated emoji** and **prints**, plus a small **companion app** that uploads them to each person's own VRChat account.
 
-Every conversation with the bot happens in a private chat. The bot is invite-only and meant for a group of friends.
+Every conversation with the bot happens in a private chat. Anyone can use it; the admin can block people.
 
 ## How it works
 
@@ -21,11 +21,18 @@ Every conversation with the bot happens in a private chat. The bot is invite-onl
 2. The bot converts it to VRChat's format and sends the finished PNG back. They can upload that file by hand at vrchat.com, no companion needed.
 3. With the companion running on their PC, they tap **Upload to VRChat** instead. The companion picks up the job and uploads it with their own VRChat session.
 
-### Why a companion app
+### VRChat's rules, please read
 
-VRChat's [Creator Guidelines](https://hello.vrchat.com/creator-guidelines) (API Usage section) say apps must never ask for or store anyone's VRChat credentials or session data, and must not act on another user's behalf: VRChat assumes API calls come from the user's own device and IP. A bot that logged into your friends' accounts from a server would get them and you moderated.
+VRChat's [Creator Guidelines](https://hello.vrchat.com/creator-guidelines) (API Usage / Bots) allow applications that use the API, with rules. The ones that matter here, in short:
 
-So the server never sees a VRChat login. The companion runs on each person's PC, logs in there (password goes straight to VRChat and is not saved, only the session cookie is kept locally), and uploads from that PC. The server only holds converted images and a per-device pairing token.
+- No software that uploads content "on a user's behalf, whether server-hosted or client-run". The examples are worlds and avatars "or other similar asset types"; whether stickers, emoji and prints count is not stated.
+- Never request log-in information from users in any situation, and never ask for or store passwords, auth tokens or session data.
+- Don't act on behalf of another user; API calls are expected to come from the user's own device and IP.
+- For disruptive applications, VRChat says it moderates the author and all users of the application.
+
+**The converter** (send an image, get a VRChat-ready file, upload it on vrchat.com yourself) doesn't touch VRChat's API and conflicts with none of this.
+
+**The companion does not fully comply.** It runs on each person's own PC and the server never sees a VRChat login, which respects the device and IP rule. But it asks for the VRChat password (sent only to VRChat, not saved), keeps the session cookie on that PC, and uploads content. Use it, and offer it to others, at your own risk.
 
 ## What it makes
 
@@ -92,17 +99,23 @@ bun install
 bun run start
 ```
 
-Run exactly one copy per bot token: Telegram delivers messages to only one poller and answers `409 Conflict` to the others. Don't scale the bot to more than one replica, and stop any copy on your PC once the server runs it. During a redeploy the old and new copy may overlap for a moment; the new one keeps retrying for up to 3 minutes until the old one is gone.
+Run exactly one copy per bot token: Telegram delivers messages to only one poller and answers `409 Conflict` to the others. Don't scale the bot to more than one replica, and stop any copy on your PC once the server runs it. During a redeploy the old and new copy may overlap for a moment; the new one keeps retrying and logs `Took over after ...` once it receives messages. It never exits because of a conflict, so companions stay connected.
+
+**Storage must be persistent.** Pairings, queued uploads and blocks live in the SQLite database in `DATA_DIR` (`/data` in the Docker image). Without a persistent volume there, every redeploy starts empty and companions get `Unknown device`. The startup log says whether it opened an existing database or created a new one, and `/health` returns `x-instance`, `x-uptime-seconds` and `x-database-created` headers to check from outside:
+
+```bash
+curl -sI -X GET https://your-domain/health
+```
 
 The companion API listens on `PORT` (default 8080). Data (SQLite database and converted files) goes to `DATA_DIR`; files are deleted after 7 days.
 
 ## Using it
 
-**Owner:** message the bot, then send `/invite` to get a one-time invite link for each friend. `/users` lists people, `/revoke <telegram id>` removes someone.
+**Owner:** `/users` shows how many people use the bot and the newest ones, `/block <telegram id>` locks someone out (and disconnects their companions), `/unblock <telegram id>` lets them back in. Each user can send 20 files per 10 minutes and 100 per day.
 
-**Friends:**
+**Everyone:**
 
-1. Open the invite link and press Start.
+1. Open the bot and press Start.
 2. Send an image, GIF or short video and pick Sticker, Emoji or Print.
 3. For one-tap uploads, send `/pair`. Download the companion from the links in that message, run it, paste the pairing link, and log in to VRChat when it asks.
 4. Keep the companion running while you want uploads to go through. Uploads tapped while it is off wait in the queue.

@@ -1,41 +1,60 @@
 import { GrammyError } from "grammy";
 
-export interface ConflictGraceOptions {
-  // How long to keep retrying while another copy of the bot holds the token.
-  graceMs: number;
-  // Pause between attempts.
-  retryMs: () => number;
+export interface PollerOptions {
+  // Pause before the given retry (1 = first).
+  retryMs: (attempt: number) => number;
+  // How often to repeat the reminder while a conflict lasts.
+  reminderMs: number;
   isStopping: () => boolean;
-  // Called once at the start of each conflict.
   onConflict: () => void;
+  onStillConflicting: (durationMs: number) => void;
+  onTookOver: (durationMs: number) => void;
 }
 
 export function isConflict(err: unknown): boolean {
   return err instanceof GrammyError && err.error_code === 409;
 }
 
-// Run long polling and start it again while Telegram answers 409 (another copy is polling).
-// During a redeploy the old and new copy overlap for a moment; retrying lets the new copy take over
-// (each attempt also cuts off the other copy's request) instead of the new one giving up for good.
-// Gives up with the 409 error if the conflict lasts longer than graceMs.
-export async function pollWithConflictGrace(start: () => Promise<void>, options: ConflictGraceOptions): Promise<void> {
-  let conflictSince: number | null = null;
-  for (;;) {
-    const startedAt = Date.now();
-    try {
-      await start();
-      return;
-    } catch (err) {
-      if (options.isStopping()) return;
-      if (!isConflict(err)) throw err;
-      const now = Date.now();
-      // Polling ran fine for longer than the grace period before this: treat it as a new conflict.
-      if (conflictSince === null || now - startedAt > options.graceMs) {
-        conflictSince = now;
-        options.onConflict();
+// Keeps Telegram long polling alive through 409 conflicts (another copy polling the same token).
+// It never gives up: exiting would also take down the companion API, and a hosting platform would
+// restart the process straight back into the same conflict.
+export class TelegramPoller {
+  private conflictSince: number | null = null;
+  private lastReminder = 0;
+  private attempts = 0;
+
+  constructor(private readonly options: PollerOptions) {}
+
+  // Call after every completed getUpdates: the only proof that this copy is the one receiving messages.
+  polled(): void {
+    if (this.conflictSince === null) return;
+    const duration = Date.now() - this.conflictSince;
+    this.conflictSince = null;
+    this.attempts = 0;
+    this.options.onTookOver(duration);
+  }
+
+  async run(start: () => Promise<void>): Promise<void> {
+    for (;;) {
+      try {
+        await start();
+        return;
+      } catch (err) {
+        if (this.options.isStopping()) return;
+        if (!isConflict(err)) throw err;
+        const now = Date.now();
+        if (this.conflictSince === null) {
+          this.conflictSince = now;
+          this.lastReminder = now;
+          this.options.onConflict();
+        } else if (now - this.lastReminder >= this.options.reminderMs) {
+          this.lastReminder = now;
+          this.options.onStillConflicting(now - this.conflictSince);
+        }
+        this.attempts++;
+        await Bun.sleep(this.options.retryMs(this.attempts));
+        if (this.options.isStopping()) return;
       }
-      if (now - conflictSince >= options.graceMs) throw err;
-      await Bun.sleep(options.retryMs());
     }
   }
 }

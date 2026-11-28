@@ -213,7 +213,6 @@ beforeAll(async () => {
   api = startApi({ config: { host: "127.0.0.1", port: 0, vrchatContact: CONTACT, distDir: dir }, store, queue });
   vrc = startMockVRChat();
   user = store.upsertTelegramUser(4242, "Friend");
-  store.setAllowed(user.id, true);
 });
 
 afterAll(async () => {
@@ -351,19 +350,18 @@ describe("upload flow", () => {
     expect(store.item(item.id)?.status).toBe("done");
   });
 
-  test("empty queue returns null after the wait, revoked users are locked out", async () => {
+  test("empty queue returns null after the wait, blocked users are locked out", async () => {
     const started = Date.now();
     expect(await server.next(1)).toBeNull();
     expect(Date.now() - started).toBeGreaterThanOrEqual(900);
 
-    store.setAllowed(user.id, false);
-    await expect(server.next(0)).rejects.toThrow(/revoked/);
-    store.setAllowed(user.id, true);
+    store.setBlocked(user.id, true);
+    await expect(server.next(0)).rejects.toThrow(/can't use this bot/);
+    store.setBlocked(user.id, false);
   });
 
   test("another user's device can't touch the job", async () => {
     const other = store.upsertTelegramUser(777, "Stranger");
-    store.setAllowed(other.id, true);
     const code = store.createPairCode(other.id);
     const paired = await pairDevice(`${api.url.origin}/pair/${code}`, "stranger-pc");
     const strangerServer = new ServerClient(paired.serverUrl, paired.token);
@@ -505,5 +503,33 @@ describe("companion downloads", () => {
     expect(await mac.text()).toBe("local build");
 
     expect((await fetch(`${api.url.origin}/download/amiga`, { redirect: "manual" })).status).toBe(404);
+  });
+});
+
+describe("health and devices", () => {
+  test("health identifies the process and the database age", async () => {
+    const first = await fetch(`${api.url.origin}/health`);
+    const second = await fetch(`${api.url.origin}/health`);
+    expect(await first.text()).toBe("ok");
+    expect(first.headers.get("x-instance")).toMatch(/^[a-z0-9]{6}$/);
+    expect(second.headers.get("x-instance")).toBe(first.headers.get("x-instance"));
+    expect(Date.parse(first.headers.get("x-database-created") ?? "")).toBeGreaterThan(0);
+  });
+
+  test("many wrong codes don't stop someone else from pairing", async () => {
+    for (let i = 0; i < 150; i++) {
+      const res = await fetch(`${api.url.origin}/api/pair`, { method: "POST", body: JSON.stringify({ code: `WRONG${i}`, deviceName: "x" }) });
+      expect(res.status).toBe(404);
+    }
+    const paired = await pairDevice(`${api.url.origin}/pair/${store.createPairCode(user.id)}`, "real-pc");
+    expect(paired.userName).toBe("Friend");
+  });
+
+  test("a user keeps at most five companions, the newest ones", () => {
+    const many = store.upsertTelegramUser(9191, "Many");
+    const tokens = Array.from({ length: 7 }, (_, i) => store.createDevice(many.id, `pc-${i}`));
+    expect(store.devices(many.id).map((d) => d.name)).toEqual(["pc-2", "pc-3", "pc-4", "pc-5", "pc-6"]);
+    expect(store.deviceByToken(tokens[0] ?? "")).toBeNull();
+    expect(store.deviceByToken(tokens[6] ?? "")?.name).toBe("pc-6");
   });
 });

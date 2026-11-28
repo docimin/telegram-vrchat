@@ -10,12 +10,16 @@ import { type JobQueue, inputPath, itemOffer, itemParams, outputPath, previewPat
 import { MediaError, aspectRatio, hasTransparency, inspect, isPrintShaped } from "./media.ts";
 import { type ItemRow, type Store, type UserRow, randomId } from "./store.ts";
 import { PLATFORMS } from "../shared/release.ts";
+import { KeyedQueue, RateLimiter } from "./limits.ts";
 import { addSecret, logError } from "./log.ts";
 
 export interface BotDeps {
   config: Config;
   store: Store;
   queue: JobQueue;
+  // Handle different users side by side instead of making everyone wait for the current conversion.
+  concurrent?: boolean;
+  filesPerWindow?: number;
 }
 
 type BotContext = Context & { appUser?: UserRow };
@@ -114,37 +118,43 @@ Without it, I send you the finished file to upload at ${INVENTORY_URL}.
 const ADMIN_HELP = `
 
 <b>Admin</b>
-/invite - create a one-time invite link
-/users - list users
-/revoke &lt;telegram id&gt; - remove someone's access`;
+/users - how many people use the bot, and the newest ones
+/block &lt;telegram id&gt; - stop someone from using the bot
+/unblock &lt;telegram id&gt; - let them use it again`;
 
 export const CREDIT = "Made by Herr Coroni";
 
 // Shown in the empty chat before someone presses Start, and on the bot's profile.
-const BOT_DESCRIPTION = `Turn images, GIFs and short videos into VRChat stickers, emoji and prints, and upload them to your own VRChat account with the companion app. Invite only.
+const BOT_DESCRIPTION = `Turn images, GIFs and short videos into VRChat stickers, emoji and prints, and upload them to your own VRChat account with the companion app.
 
 ${CREDIT}.`;
 const BOT_SHORT_DESCRIPTION = `VRChat stickers, emoji and prints from your images. ${CREDIT}.`;
 
-const NOT_INVITED = "This bot is invite-only. Ask the owner for an invite link.";
+const BLOCKED = "You can't use this bot.";
+
+// Per user, so one person can't fill the disk or keep the converters busy for everyone.
+const FILES_PER_WINDOW = 20;
+const FILES_WINDOW_MS = 10 * 60 * 1000;
+const FILES_PER_DAY = 100;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const USERS_SHOWN = 30;
 
 export function createBot(deps: BotDeps): Bot<BotContext> {
   const { config, store, queue } = deps;
   addSecret(config.telegramToken);
   const bot = new Bot<BotContext>(config.telegramToken, { client: { apiRoot: config.telegramApiRoot } });
   const busy = new Set<string>();
+  const intakeLimiter = new RateLimiter(deps.filesPerWindow ?? FILES_PER_WINDOW, FILES_WINDOW_MS);
+  const perChat = new KeyedQueue();
 
   const isAdmin = (user: UserRow) => user.telegram_id === config.adminTelegramId;
 
   const ensureUser = (ctx: Context): UserRow | null => {
     if (!ctx.from) return null;
-    const user = store.upsertTelegramUser(ctx.from.id, displayName(ctx));
-    if (isAdmin(user) && !user.allowed) {
-      store.setAllowed(user.id, true);
-      return { ...user, allowed: 1 };
-    }
-    return user;
+    return store.upsertTelegramUser(ctx.from.id, displayName(ctx));
   };
+
+  const isBlocked = (user: UserRow) => user.blocked === 1 && !isAdmin(user);
 
   const helpFor = (user: UserRow) => `${isAdmin(user) ? HELP + ADMIN_HELP : HELP}\n\n<i>${CREDIT}</i>`;
 
@@ -346,6 +356,10 @@ export function createBot(deps: BotDeps): Bot<BotContext> {
       await ctx.reply("That file is over 20MB, which is the most a Telegram bot can download.");
       return;
     }
+    if (!intakeLimiter.allow(String(user.id)) || store.itemCountSince(user.id, Date.now() - DAY_MS) >= FILES_PER_DAY) {
+      await ctx.reply("That's a lot of files in a short time. Please wait a bit before sending more.");
+      return;
+    }
     const id = randomId();
     const dir = join(config.dataDir, "items", id);
     const inputName = `input.${file.ext}`;
@@ -380,31 +394,32 @@ export function createBot(deps: BotDeps): Bot<BotContext> {
   // Only private chats. Everything a user does with the bot stays in their own DM.
   bot.use(async (ctx, next) => {
     if (ctx.chat?.type !== "private") return;
-    await next();
+    if (!deps.concurrent) {
+      await next();
+      return;
+    }
+    // Not awaited: grammY would otherwise hold back every other user's updates until this one is done.
+    const updateId = ctx.update.update_id;
+    void perChat.run(String(ctx.chat.id), next).catch((err) => logError(`Error while handling update ${updateId}:`, err));
   });
 
   bot.command("start", async (ctx) => {
-    let user = ensureUser(ctx);
+    const user = ensureUser(ctx);
     if (!user) return;
-    const payload = ctx.match.trim();
-    if (!user.allowed && payload.startsWith("inv") && store.useInvite(payload, user.id)) {
-      store.setAllowed(user.id, true);
-      user = { ...user, allowed: 1 };
-    }
-    if (!user.allowed) {
-      await ctx.reply(NOT_INVITED);
+    if (isBlocked(user)) {
+      await ctx.reply(BLOCKED);
       return;
     }
     await ctx.reply(helpFor(user), { parse_mode: "HTML", link_preview_options: { is_disabled: true } });
   });
 
-  // Access gate for everything below.
+  // Everyone can use the bot except people the admin blocked.
   bot.use(async (ctx, next) => {
     const user = ensureUser(ctx);
     if (!user) return;
-    if (!user.allowed) {
-      if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: NOT_INVITED, show_alert: true });
-      else await ctx.reply(NOT_INVITED);
+    if (isBlocked(user)) {
+      if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: BLOCKED, show_alert: true });
+      else await ctx.reply(BLOCKED);
       return;
     }
     ctx.appUser = user;
@@ -452,40 +467,36 @@ Keep the companion running whenever you want uploads to go through.`,
     await ctx.reply(removed ? `Disconnected ${removed} companion(s).` : "No companion was connected.");
   });
 
-  bot.command("invite", async (ctx) => {
-    if (!ctx.appUser || !isAdmin(ctx.appUser)) return;
-    const code = store.createInvite(ctx.appUser.id);
-    await ctx.reply(
-      `One-time invite link:\nhttps://t.me/${bot.botInfo.username}?start=${code}`,
-      { link_preview_options: { is_disabled: true } },
-    );
-  });
-
   bot.command("users", async (ctx) => {
     if (!ctx.appUser || !isAdmin(ctx.appUser)) return;
-    const lines = store.allowedUsers().map((u) => {
+    const { total, blocked } = store.userCounts();
+    const lines = store.newestUsers(USERS_SHOWN).map((u) => {
       const devices = store.devices(u.id).length;
-      return `- ${esc(u.name)} (<code>${u.telegram_id ?? "?"}</code>, ${devices} companion${devices === 1 ? "" : "s"})`;
+      const notes = [`${devices} companion${devices === 1 ? "" : "s"}`, ...(u.blocked ? ["blocked"] : [])];
+      return `- ${esc(u.name.slice(0, 40))} (<code>${u.telegram_id ?? "?"}</code>, ${notes.join(", ")})`;
     });
-    await ctx.reply(`<b>Users</b>\n${lines.join("\n") || "none"}`, { parse_mode: "HTML" });
+    const more = total > lines.length ? `\nNewest ${lines.length} of ${total} shown.` : "";
+    await ctx.reply(`<b>Users</b>: ${total}, ${blocked} blocked\n${lines.join("\n")}${more}`, { parse_mode: "HTML" });
   });
 
-  bot.command("revoke", async (ctx) => {
+  const setBlocked = async (ctx: BotContext, argument: string, blocked: boolean): Promise<void> => {
     if (!ctx.appUser || !isAdmin(ctx.appUser)) return;
-    const telegramId = Number(ctx.match.trim());
-    const target = Number.isInteger(telegramId) ? store.userByTelegramId(telegramId) : null;
+    const telegramId = Number(argument.trim());
+    const target = argument.trim() && Number.isInteger(telegramId) ? store.userByTelegramId(telegramId) : null;
     if (!target) {
-      await ctx.reply("Usage: /revoke <telegram id> (see /users)");
+      await ctx.reply(`Usage: /${blocked ? "block" : "unblock"} <telegram id> (see /users)`);
       return;
     }
     if (isAdmin(target)) {
-      await ctx.reply("You can't revoke yourself.");
+      await ctx.reply("You can't block yourself.");
       return;
     }
-    store.setAllowed(target.id, false);
-    store.deleteDevices(target.id);
-    await ctx.reply(`Revoked access for ${target.name}.`);
-  });
+    store.setBlocked(target.id, blocked);
+    if (blocked) store.deleteDevices(target.id);
+    await ctx.reply(`${blocked ? "Blocked" : "Unblocked"} ${target.name}.`);
+  };
+  bot.command("block", (ctx) => setBlocked(ctx, ctx.match, true));
+  bot.command("unblock", (ctx) => setBlocked(ctx, ctx.match, false));
 
   // Incoming media.
 

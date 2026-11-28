@@ -2,16 +2,29 @@ import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { JobParams, UploadKind } from "../shared/protocol.ts";
 import { removeWhiteBackground } from "./background.ts";
+import { Semaphore } from "./limits.ts";
 import { inputPath, itemParams, outputPath } from "./jobs.ts";
 import { type PrintMode, makePrint, makeSpriteSheet, makeSquare } from "./media.ts";
 import type { ItemRow, Store } from "./store.ts";
 
+// Conversions are CPU and memory heavy; more at once would let a few users starve the server.
+const conversions = new Semaphore(2);
+
 // Chat-platform-neutral conversion step: turn an item's input into the VRChat-ready PNG.
-export async function convertItem(
+export function convertItem(
   store: Store,
   item: ItemRow,
   kind: UploadKind,
   printMode: PrintMode = "fill",
+): Promise<ItemRow> {
+  return conversions.run(() => convert(store, item, kind, printMode));
+}
+
+async function convert(
+  store: Store,
+  item: ItemRow,
+  kind: UploadKind,
+  printMode: PrintMode,
 ): Promise<ItemRow> {
   const input = inputPath(item);
   const output = outputPath(item);
@@ -52,7 +65,7 @@ export async function removeBackground(
   item: ItemRow,
 ): Promise<{ item: ItemRow; outcome: "removed" | "nothing" | "everything" }> {
   const out = join(item.dir, NO_BACKGROUND_NAME);
-  const { removedRatio } = await removeWhiteBackground(inputPath(item), out);
+  const { removedRatio } = await conversions.run(() => removeWhiteBackground(inputPath(item), out));
   if (removedRatio < MIN_REMOVED || removedRatio > MAX_REMOVED) {
     await rm(out, { force: true });
     return { item, outcome: removedRatio < MIN_REMOVED ? "nothing" : "everything" };

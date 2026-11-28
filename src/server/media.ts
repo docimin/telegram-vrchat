@@ -22,6 +22,21 @@ const FRAME_SIZE = 512;
 const PRINT_ASPECT = PRINT_WIDTH / PRINT_HEIGHT;
 
 const VIDEO_EXTENSIONS = new Set(["mp4", "webm", "mov", "mkv", "gif"]);
+const IMAGE_FORMATS = new Set<string>(["png", "jpeg", "webp", "gif"]);
+// Decoding needs several bytes per pixel, so a small file with huge dimensions could exhaust memory.
+const MAX_PIXELS = 50_000_000;
+const TOOL_TIMEOUT_MS = 60_000;
+
+// FFmpeg demuxer for a file, from its first bytes. Pinning it means a playlist or script renamed to
+// .mp4 is never interpreted as one (those formats can point ffmpeg at other files).
+export async function demuxerFor(path: string): Promise<"mov" | "matroska" | "gif"> {
+  const head = new Uint8Array(await Bun.file(path).slice(0, 12).arrayBuffer());
+  const ascii = String.fromCharCode(...head);
+  if (ascii.startsWith("GIF8")) return "gif";
+  if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return "matroska";
+  if (["ftyp", "moov", "mdat", "wide", "free", "skip"].includes(ascii.slice(4, 8))) return "mov";
+  throw new MediaError("That doesn't look like a GIF, MP4, MOV or WebM file.");
+}
 
 // Decide whether a downloaded file is a still image or an animation.
 export async function inspect(path: string, ext: string): Promise<SourceType> {
@@ -32,6 +47,8 @@ export async function inspect(path: string, ext: string): Promise<SourceType> {
   } catch {
     throw new MediaError("That file doesn't look like an image I can read.");
   }
+  if (!IMAGE_FORMATS.has(meta.format)) throw new MediaError("I can read PNG, JPG, WebP and GIF images.");
+  if (meta.width * meta.height > MAX_PIXELS) throw new MediaError("That image is too large, the limit is 50 megapixels.");
   if (meta.width < MIN_SIDE || meta.height < MIN_SIDE) {
     throw new MediaError(`The image is too small, VRChat needs at least ${MIN_SIDE}x${MIN_SIDE}.`);
   }
@@ -159,7 +176,15 @@ function parseRate(rate: string | undefined): number {
 async function run(cmd: string[]): Promise<string> {
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
-    proc = Bun.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    proc = Bun.spawn(cmd, {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      // ffmpeg parses files from strangers: it gets no access to the bot token and can't run forever.
+      env: { PATH: process.env.PATH ?? "" },
+      timeout: TOOL_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+    });
   } catch {
     throw new Error(`${cmd[0]} is not installed or not on PATH`);
   }
@@ -168,8 +193,14 @@ async function run(cmd: string[]): Promise<string> {
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
+  if (proc.signalCode === "SIGKILL") throw new MediaError("That file took too long to convert. Try a shorter or smaller one.");
   if (code !== 0) throw new Error(`${cmd[0]} failed (${code}): ${stderr.trim().slice(-500)}`);
   return stdout;
+}
+
+// Input options: one fixed demuxer, local files only.
+function safeInput(demuxer: string): string[] {
+  return ["-protocol_whitelist", "file", "-f", demuxer];
 }
 
 export async function probe(input: string): Promise<{ duration: number; fps: number; codec: string }> {
@@ -177,6 +208,7 @@ export async function probe(input: string): Promise<{ duration: number; fps: num
     "ffprobe",
     "-v",
     "error",
+    ...safeInput(await demuxerFor(input)),
     "-select_streams",
     "v:0",
     "-show_entries",
@@ -220,6 +252,12 @@ export async function makeSpriteSheet(
       "ffmpeg",
       "-v",
       "error",
+      "-nostdin",
+      "-threads",
+      "2",
+      "-max_pixels",
+      String(MAX_PIXELS),
+      ...safeInput(await demuxerFor(input)),
       ...(decoder ? ["-c:v", decoder] : []),
       "-i",
       input,

@@ -23,6 +23,8 @@ let store: Store;
 let queue: JobQueue;
 let bot: ReturnType<typeof createBot>;
 let telegram: ReturnType<typeof Bun.serve>;
+let config: Config;
+let slowDownloadMs = 0;
 const calls: Call[] = [];
 const fixtures = new Map<string, string>();
 let nextMessageId = 100;
@@ -37,6 +39,7 @@ function startMockTelegram() {
       const file = /^\/file\/bot[^/]+\/(.+)$/.exec(url.pathname);
       if (file?.[1]) {
         const path = fixtures.get(file[1]);
+        if (slowDownloadMs) await Bun.sleep(slowDownloadMs);
         return path ? new Response(Bun.file(path)) : new Response("missing", { status: 404 });
       }
       const method = /^\/bot[^/]+\/(\w+)$/.exec(url.pathname)?.[1] ?? "unknown";
@@ -142,7 +145,7 @@ beforeAll(async () => {
   telegram = startMockTelegram();
   store = new Store(join(dir, "bot.sqlite"));
   queue = new JobQueue(store);
-  const config: Config = {
+  config = {
     telegramToken: "123456:TEST",
     telegramApiRoot: telegram.url.origin,
     adminTelegramId: ADMIN,
@@ -168,12 +171,16 @@ beforeEach(() => {
 });
 
 describe("access", () => {
-  test("strangers are turned away, group chats are ignored", async () => {
-    await send(message(STRANGER, { photo: [{ file_id: "photos/portrait.jpg", file_unique_id: "p", width: 600, height: 1000 }] }));
-    expect(last("sendMessage").params.text).toContain("invite-only");
-    expect(calls.some((c) => c.method === "getFile")).toBe(false);
+  test("anyone can start the bot without an invite, old invite links just work as /start", async () => {
+    await send(command(FRIEND, "/start"));
+    expect(last("sendMessage").params.text).toContain("VRChat upload bot");
+    expect(last("sendMessage").params.text).toContain("<i>Made by Herr Coroni</i>");
+    expect(String(last("sendMessage").params.text)).not.toContain("/invite");
+    await send(command(STRANGER, "/start invOLDLINK12345"));
+    expect(last("sendMessage").params.text).toContain("VRChat upload bot");
+  });
 
-    calls.length = 0;
+  test("group chats are ignored", async () => {
     await bot.handleUpdate({
       update_id: nextUpdateId++,
       message: { message_id: 1, date: 0, chat: { id: -5, type: "group", title: "g" }, from: person(FRIEND), text: "/help" },
@@ -181,20 +188,66 @@ describe("access", () => {
     expect(calls).toHaveLength(0);
   });
 
-  test("admin invite link lets a friend in exactly once", async () => {
-    await send(command(ADMIN, "/invite"));
-    const text = String(last("sendMessage").params.text);
-    const code = /start=(inv\w+)/.exec(text)?.[1];
-    expect(text).toContain("https://t.me/test_bot?start=");
-    expect(code).toBeDefined();
+  test("only the admin can block; a blocked user is locked out until unblocked", async () => {
+    await send(command(FRIEND, `/block ${STRANGER}`));
+    expect(store.userByTelegramId(STRANGER)?.blocked).toBe(0);
 
-    await send(command(FRIEND, `/start ${code}`));
+    const stranger = store.userByTelegramId(STRANGER);
+    if (!stranger) throw new Error("missing");
+    store.createDevice(stranger.id, "pc");
+    await send(command(ADMIN, `/block ${STRANGER}`));
+    expect(last("sendMessage").params.text).toBe(`Blocked User${STRANGER}.`);
+    expect(store.devices(stranger.id)).toHaveLength(0);
+
+    calls.length = 0;
+    await send(message(STRANGER, { photo: [{ file_id: "photos/portrait.jpg", file_unique_id: "p", width: 600, height: 1000 }] }));
+    expect(last("sendMessage").params.text).toBe("You can't use this bot.");
+    expect(calls.some((c) => c.method === "getFile")).toBe(false);
+    await send(command(STRANGER, "/start"));
+    expect(last("sendMessage").params.text).toBe("You can't use this bot.");
+    await send(command(ADMIN, "/users"));
+    expect(String(last("sendMessage").params.text)).toContain("1 blocked");
+
+    await send(command(ADMIN, `/unblock ${STRANGER}`));
+    await send(command(STRANGER, "/start"));
     expect(last("sendMessage").params.text).toContain("VRChat upload bot");
-    expect(last("sendMessage").params.text).toContain("<i>Made by Herr Coroni</i>");
-    expect(store.userByTelegramId(FRIEND)?.allowed).toBe(1);
+  });
 
-    await send(command(STRANGER, `/start ${code}`));
-    expect(last("sendMessage").params.text).toContain("invite-only");
+  test("admins can't block themselves, bad input shows the usage", async () => {
+    await send(command(ADMIN, `/block ${ADMIN}`));
+    expect(last("sendMessage").params.text).toBe("You can't block yourself.");
+    await send(command(ADMIN, "/block"));
+    expect(String(last("sendMessage").params.text)).toContain("Usage: /block");
+  });
+
+  test("one user can't flood the bot, others are unaffected", async () => {
+    const limited = createBot({ config, store, queue, filesPerWindow: 1 });
+    await limited.init();
+    const photo = { photo: [{ file_id: "photos/portrait.jpg", file_unique_id: "p", width: 600, height: 1000 }] };
+    const push = async (from: number) => {
+      calls.length = 0;
+      await limited.handleUpdate({ update_id: nextUpdateId++, ...message(from, photo) } as Update);
+      return String(last("sendMessage").params.text);
+    };
+    expect(await push(STRANGER)).toContain("What should this become?");
+    expect(await push(STRANGER)).toContain("a lot of files");
+    expect(await push(FRIEND)).toContain("What should this become?");
+  });
+
+  test("a slow user doesn't hold up everyone else", async () => {
+    const shared = createBot({ config, store, queue, concurrent: true });
+    await shared.init();
+    calls.length = 0;
+    slowDownloadMs = 600;
+    const started = Date.now();
+    await shared.handleUpdate({ update_id: nextUpdateId++, ...message(STRANGER, { photo: [{ file_id: "photos/portrait.jpg", file_unique_id: "p", width: 600, height: 1000 }] }) } as Update);
+    await shared.handleUpdate({ update_id: nextUpdateId++, ...command(FRIEND, "/help") } as Update);
+    await Bun.sleep(100);
+    expect(last("sendMessage").params.chat_id).toBe(FRIEND);
+    expect(Date.now() - started).toBeLessThan(500);
+    await Bun.sleep(900);
+    slowDownloadMs = 0;
+    expect(last("sendMessage").params.chat_id).toBe(STRANGER);
   });
 });
 
@@ -293,7 +346,6 @@ describe("conversion flow", () => {
   test("other users can't press someone else's buttons", async () => {
     await send(message(FRIEND, { document: { file_id: "documents/logo.png", file_unique_id: "d", file_name: "logo.png", mime_type: "image/png" } }));
     const id = itemIdFrom(last("sendMessage"));
-    store.setAllowed(store.upsertTelegramUser(STRANGER, "Stranger").id, true);
     await send(press(STRANGER, `k:${id}:sticker`, 1));
     expect(last("answerCallbackQuery").params.text).toBe("That item is gone.");
     expect(store.item(id)?.status).toBe("new");

@@ -4,7 +4,7 @@ import { LOCAL_BUILDS, PLATFORMS, latestReleaseDownload } from "../shared/releas
 import type { Config } from "./config.ts";
 import { type JobQueue, outputPath, previewExtension, toJob } from "./jobs.ts";
 import { logError } from "./log.ts";
-import type { DeviceRow, Store } from "./store.ts";
+import { type DeviceRow, type Store, randomId } from "./store.ts";
 
 export interface ApiDeps {
   config: Pick<Config, "host" | "port" | "vrchatContact" | "distDir">;
@@ -23,31 +23,6 @@ function error(status: number, message: string): Response {
   return json({ error: message }, status);
 }
 
-// Small fixed-window limiter so pairing codes can't be brute forced.
-class RateLimiter {
-  private readonly hits = new Map<string, { count: number; resetAt: number }>();
-  constructor(
-    private readonly limit: number,
-    private readonly windowMs: number,
-  ) {}
-
-  allow(key: string): boolean {
-    const now = Date.now();
-    const entry = this.hits.get(key);
-    if (!entry || entry.resetAt < now) {
-      this.hits.set(key, { count: 1, resetAt: now + this.windowMs });
-      if (this.hits.size > 10_000) this.prune(now);
-      return true;
-    }
-    entry.count += 1;
-    return entry.count <= this.limit;
-  }
-
-  private prune(now: number): void {
-    for (const [key, entry] of this.hits) if (entry.resetAt < now) this.hits.delete(key);
-  }
-}
-
 const PAIR_PAGE = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pair companion</title>
@@ -58,7 +33,9 @@ Copy the link from Telegram and paste it into the companion app when it asks for
 
 export function startApi(deps: ApiDeps) {
   const { config, store, queue } = deps;
-  const pairLimiter = new RateLimiter(10, 10 * 60 * 1000);
+  // Lets anyone tell from outside whether two answers came from the same process and database.
+  const instance = randomId().slice(0, 6);
+  const startedAt = Date.now();
 
   const authenticate = (req: Request): DeviceRow | null => {
     const header = req.headers.get("authorization") ?? "";
@@ -77,19 +54,29 @@ export function startApi(deps: ApiDeps) {
     // Long polls hold requests for up to 30s.
     idleTimeout: 60,
     routes: {
-      "/health": new Response("ok"),
+      "/health": () =>
+        new Response("ok", {
+          headers: {
+            "cache-control": "no-store",
+            "x-instance": instance,
+            "x-uptime-seconds": String(Math.round((Date.now() - startedAt) / 1000)),
+            "x-database-created": store.createdAt().toISOString(),
+          },
+        }),
 
       "/pair/:code": () => new Response(PAIR_PAGE, { headers: { "content-type": "text/html; charset=utf-8" } }),
 
       "/api/pair": {
-        POST: async (req, srv) => {
-          const ip = srv.requestIP(req)?.address ?? "unknown";
-          if (!pairLimiter.allow(ip)) return error(429, "Too many pairing attempts, try again later");
+        // No attempt limit: behind a reverse proxy everyone shares one address, so a stranger could lock
+        // out all pairing. Guessing is hopeless anyway: 10 random characters, single use, 10 minutes.
+        POST: async (req) => {
           const body = PairRequest.safeParse(await req.json().catch(() => null));
           if (!body.success) return error(400, "Invalid pairing request");
           const userId = store.consumePairCode(body.data.code);
           const user = userId === null ? null : store.userById(userId);
-          if (!user || !user.allowed) return error(404, "Pairing code is invalid or expired, ask the bot for a new one with /pair");
+          if (!user || user.blocked) {
+            return error(404, "Pairing code is invalid or expired, ask the bot for a new one with /pair");
+          }
           const token = store.createDevice(user.id, body.data.deviceName);
           return json({ token, userName: user.name, contact: config.vrchatContact });
         },
@@ -100,7 +87,7 @@ export function startApi(deps: ApiDeps) {
           const device = authenticate(req);
           if (!device) return error(401, "Unknown device, pair again");
           const user = store.userById(device.user_id);
-          if (!user?.allowed) return error(403, "Your access to the bot was revoked");
+          if (!user || user.blocked) return error(403, "You can't use this bot");
           return json({ userName: user.name, deviceName: device.name, queued: store.queuedCount(user.id) });
         },
       },
@@ -109,7 +96,7 @@ export function startApi(deps: ApiDeps) {
         GET: async (req) => {
           const device = authenticate(req);
           if (!device) return error(401, "Unknown device, pair again");
-          if (!store.userById(device.user_id)?.allowed) return error(403, "Your access to the bot was revoked");
+          if (store.userById(device.user_id)?.blocked !== 0) return error(403, "You can't use this bot");
           const wait = Number(new URL(req.url).searchParams.get("wait") ?? "0");
           const waitMs = Math.max(0, Math.min(MAX_WAIT_SECONDS, Number.isFinite(wait) ? wait : 0)) * 1000;
           const item = await queue.next(device.user_id, waitMs, req.signal);
