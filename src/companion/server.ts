@@ -83,8 +83,10 @@ export class ServerClient {
     return NextJobResponse.parse(await res.json()).job;
   }
 
-  async file(jobId: string): Promise<Blob> {
-    const res = await this.call(`/api/jobs/${encodeURIComponent(jobId)}/file`);
+  // author: the VRChat display name, drawn on print cards as "Captured by".
+  async file(jobId: string, author?: string): Promise<Blob> {
+    const query = author ? `?author=${encodeURIComponent(author)}` : "";
+    const res = await this.call(`/api/jobs/${encodeURIComponent(jobId)}/file${query}`);
     return new Blob([await res.arrayBuffer()], { type: "image/png" });
   }
 

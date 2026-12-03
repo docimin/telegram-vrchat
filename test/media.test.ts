@@ -10,7 +10,10 @@ import {
   hasTransparency,
   inspect,
   isPrintShaped,
+  CARD_HEIGHT,
+  CARD_WIDTH,
   makePrint,
+  makePrintCard,
   makeSpriteSheet,
   makeSquare,
 } from "../src/server/media.ts";
@@ -98,14 +101,6 @@ describe("still images", () => {
     expect([meta.format, meta.width, meta.height]).toEqual(["png", 1920, 1080]);
   });
 
-  test("print fit keeps the whole photo on a blurred 1920x1080 background", async () => {
-    const input = join(dir, "portrait.jpg");
-    const out = join(dir, "print-fit.png");
-    await makePrint(input, out, "fit");
-    const meta = await sharp(out).metadata();
-    expect([meta.width, meta.height, meta.hasAlpha]).toEqual([1920, 1080, false]);
-  });
-
   // 400x300 RGBA: invisible pixels carry bright red colour data, a 100x100 opaque blue box sits in the middle.
   async function transparentArt(path: string): Promise<void> {
     const w = 400;
@@ -125,7 +120,20 @@ describe("still images", () => {
     return [...(await sharp(path).ensureAlpha().extract({ left: x, top: y, width: 1, height: 1 }).raw().toBuffer())];
   }
 
-  test("transparent picture as print keeps its transparency in both modes", async () => {
+  test("print fit keeps the whole picture on white bars, like VRChat's own uploader", async () => {
+    const input = join(dir, "portrait.jpg");
+    const out = join(dir, "print-fit.png");
+    await makePrint(input, out, "fit");
+    const meta = await sharp(out).metadata();
+    expect([meta.width, meta.height, meta.hasAlpha]).toEqual([1920, 1080, false]);
+    // A portrait photo leaves white bars left and right, the photo itself stays in the middle.
+    expect(await pixel(out, 10, 540)).toEqual([255, 255, 255, 255]);
+    expect(await pixel(out, 1910, 540)).toEqual([255, 255, 255, 255]);
+    const [r = 0, g = 0, b = 0] = await pixel(out, 960, 540);
+    expect([r, g, b].map((v) => Math.round(v / 10))).toEqual([3, 12, 20]);
+  });
+
+  test("transparent picture as print sits on white, hidden colours never show", async () => {
     const input = join(dir, "art.png");
     await transparentArt(input);
     expect(await hasTransparency(input)).toBe(true);
@@ -133,19 +141,42 @@ describe("still images", () => {
       const out = join(dir, `art-print-${mode}.png`);
       expect(await makePrint(input, out, mode)).toEqual({ transparent: true });
       const meta = await sharp(out).metadata();
-      expect([meta.width, meta.height, meta.hasAlpha]).toEqual([1920, 1080, true]);
-      // Hidden red never becomes visible; the box stays opaque blue.
-      expect((await pixel(out, 0, 0))[3]).toBe(0);
+      expect([meta.width, meta.height, meta.hasAlpha]).toEqual([1920, 1080, false]);
+      expect(await pixel(out, 0, 0)).toEqual([255, 255, 255, 255]);
       expect(await pixel(out, 960, 540)).toEqual([0, 0, 255, 255]);
-      const { channels } = await sharp(out).stats();
-      const visibleRed = await sharp(out).ensureAlpha().raw().toBuffer();
-      let leaked = 0;
-      for (let i = 0; i < visibleRed.length; i += 4) {
-        if ((visibleRed[i + 3] ?? 0) > 0 && (visibleRed[i] ?? 0) > 128) leaked++;
-      }
-      expect(leaked).toBe(0);
-      expect(channels).toHaveLength(4);
+      const data = await sharp(out).raw().toBuffer();
+      let red = 0;
+      for (let i = 0; i < data.length; i += 3) if ((data[i] ?? 0) > 200 && (data[i + 1] ?? 0) < 80) red++;
+      expect(red).toBe(0);
     }
+  });
+
+  test("print card has VRChat's layout: 2048x1440, photo at (64, 69), note and captions below", async () => {
+    const source = join(dir, "card-source.jpg");
+    const photo = join(dir, "card-photo.png");
+    const card = join(dir, "card.png");
+    await portraitPhoto(source);
+    await makePrint(source, photo, "fill");
+    await makePrintCard(photo, card, { note: "fun <b>night</b> & more", author: "Faye", date: new Date("2026-12-03T12:00:00Z") });
+    const meta = await sharp(card).metadata();
+    // Like VRChat's own cards: RGBA, but every pixel fully opaque.
+    expect([meta.width, meta.height, (await sharp(card).stats()).isOpaque]).toEqual([CARD_WIDTH, CARD_HEIGHT, true]);
+    expect(await pixel(card, 20, 20)).toEqual([255, 255, 255, 255]);
+    expect(await pixel(card, 64 + 960, 69 + 540)).toEqual(await pixel(photo, 960, 540));
+    expect(await pixel(card, 63, 600)).toEqual([255, 255, 255, 255]);
+    expect(await pixel(card, 1984, 600)).toEqual([255, 255, 255, 255]);
+    const ink = async (left: number, top: number, width: number, height: number) => {
+      const data = await sharp(card).extract({ left, top, width, height }).raw().toBuffer();
+      let dark = 0;
+      for (let i = 0; i < data.length; i += 3) if ((data[i] ?? 255) < 100) dark++;
+      return dark;
+    };
+    expect(await ink(300, 1180, 1448, 160)).toBeGreaterThan(500);
+    expect(await ink(64, 1380, 400, 50)).toBeGreaterThan(200);
+    expect(await ink(1700, 1380, 284, 50)).toBeGreaterThan(200);
+
+    await makePrintCard(photo, card, { author: "Faye", date: new Date("2026-12-03T12:00:00Z") });
+    expect(await ink(300, 1180, 1448, 160)).toBe(0);
   });
 
   test("an alpha channel that is fully opaque counts as no transparency", async () => {

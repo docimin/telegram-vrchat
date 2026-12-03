@@ -40,7 +40,7 @@ VRChat's [Creator Guidelines](https://hello.vrchat.com/creator-guidelines) (API 
 | --- | --- | --- |
 | Image | Sticker | Transparent edges trimmed, fitted into 1024x1024 PNG, transparency kept |
 | Image | Emoji | Same as sticker, plus one of VRChat's 27 emoji effects |
-| Image | Print | 1920x1080 PNG. Non-16:9 photos: crop to fill, or fit on a blurred background. The caption becomes the print note |
+| Image | Print | The 1920x1080 photo. Non-16:9 pictures: fit with white bars (nothing cut off) or crop to fill. The caption becomes the print note. Through the companion it uploads the finished 2048x1440 card the way VRChat draws it: photo, note, "Captured by" with your VRChat name, and the date |
 | GIF / video (up to 60 s) | Animated emoji | 1024x1024 spritesheet in VRChat's 2x2 / 4x4 / 8x8 grid, up to 64 frames, frame rate picked to fit the clip |
 
 Sticker, emoji and print uploads need VRC+.
@@ -183,6 +183,8 @@ Conversion (`items.ts`, `media.ts`), the queue and the companion API know nothin
 - Prints are uploaded as a plain 1920x1080 photo. The wiki says prints are stored at 1080p but does not say whether VRChat adds the white frame itself; check the first real print.
 - The inventory limits (18 / 18 / 64) come from the VRChat Wiki. VRChat's error message for a full inventory is undocumented; the companion also treats upload errors mentioning a limit as "full".
 - The VRChat API is unofficial and can change without notice.
+
+Print cards use the fonts Open Sans and Kalam (SIL Open Font License 1.1, licence texts in `assets/fonts/`).
 
 ## Credits
 

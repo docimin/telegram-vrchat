@@ -16,6 +16,7 @@ COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
 COPY tsconfig.json ./
 COPY src ./src
+COPY assets ./assets
 
 # Database and converted files live in /data; mount a volume there to keep them across updates.
 RUN mkdir -p /data && chown bun:bun /data

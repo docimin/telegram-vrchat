@@ -114,41 +114,108 @@ export async function makeSquare(input: string, out: string): Promise<StillResul
   return { transparent };
 }
 
-// Prints are 1920x1080. "fill" crops to 16:9. "fit" keeps the whole picture: transparent images
-// are padded with transparency, opaque photos sit on a blurred copy of themselves.
+const WHITE = { r: 255, g: 255, b: 255, alpha: 1 };
+
+// The photo part of a print: 1920x1080 and opaque, like a VRChat camera photo. "fill" crops to 16:9,
+// "fit" keeps the whole picture with white bars, the way VRChat's own uploader pads it. Transparent
+// areas become white, the colour of the card around the photo.
 export async function makePrint(input: string, out: string, mode: PrintMode): Promise<StillResult> {
   const transparent = await hasTransparency(input);
-  // Only drop the alpha channel when it carries nothing; on transparent images it would expose
-  // the hidden colour data of invisible pixels.
-  const oriented = sharp(input).autoOrient();
-  const source = await (transparent ? oriented : oriented.removeAlpha()).toBuffer();
-  if (mode === "fill") {
-    await writePng(
-      sharp(source).resize(PRINT_WIDTH, PRINT_HEIGHT, { fit: "cover", position: "attention" }),
-      out,
-    );
-    return { transparent };
-  }
-  if (transparent) {
-    await writePng(
-      sharp(source).resize(PRINT_WIDTH, PRINT_HEIGHT, { fit: "contain", background: CLEAR }),
-      out,
-    );
-    return { transparent };
-  }
-  const background = await sharp(source)
-    .resize(PRINT_WIDTH, PRINT_HEIGHT, { fit: "cover" })
-    .blur(40)
-    .modulate({ brightness: 0.7 })
-    .toBuffer();
-  const foreground = await sharp(source)
-    .resize(PRINT_WIDTH, PRINT_HEIGHT, { fit: "inside" })
-    .toBuffer();
-  const composed = await sharp(background)
-    .composite([{ input: foreground, gravity: "center" }])
-    .toBuffer();
-  await writePng(sharp(composed).removeAlpha(), out);
+  const photo = sharp(input)
+    .autoOrient()
+    .resize(PRINT_WIDTH, PRINT_HEIGHT, mode === "fill" ? { fit: "cover", position: "attention" } : { fit: "contain", background: WHITE })
+    .flatten({ background: WHITE });
+  await writePng(photo, out);
   return { transparent };
+}
+
+// Layout of a print card as VRChat stores it (measured from prints made in VRChat): a white
+// 2048x1440 card, the photo at (64, 69), the note centred below it, the author bottom left and the
+// date bottom right. VRChat shows a print image as the whole card, so an uploaded print must be this.
+export const CARD_WIDTH = 2048;
+export const CARD_HEIGHT = 1440;
+const PHOTO_LEFT = 64;
+const PHOTO_TOP = 69;
+const NOTE_CENTRE_Y = 1264;
+const CAPTION_CENTRE_Y = 1405;
+const CAPTION_SIZE = 36;
+const ICON_SIZE = 28;
+const MAX_NOTE_CHARS = 120;
+const MAX_AUTHOR_CHARS = 40;
+
+const FONT_DIR = new URL("../../assets/fonts/", import.meta.url).pathname;
+const CAPTION_FONT = { font: "Open Sans", fontfile: `${FONT_DIR}OpenSans.ttf` };
+const NOTE_FONT = { font: "Kalam Light", fontfile: `${FONT_DIR}Kalam-Light.ttf` };
+
+// sharp renders text as Pango markup, so text from users must not be able to add markup.
+function plainText(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function shorten(text: string, max: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}...` : clean;
+}
+
+async function renderText(text: string, font: { font: string; fontfile: string }, size: number, width?: number) {
+  return sharp({
+    text: {
+      text: plainText(text),
+      font: `${font.font} ${size}`,
+      fontfile: font.fontfile,
+      rgba: true,
+      ...(width ? { width, align: "centre" as const, wrap: "word" as const } : {}),
+    },
+  })
+    .png()
+    .toBuffer({ resolveWithObject: true });
+}
+
+const PERSON_ICON = `<svg xmlns="http://www.w3.org/2000/svg" width="${ICON_SIZE}" height="${ICON_SIZE}" viewBox="0 0 24 24"><g fill="#444"><circle cx="12" cy="5.5" r="4.5"/><path d="M6 23v-6a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v6z"/></g></svg>`;
+const CALENDAR_ICON = `<svg xmlns="http://www.w3.org/2000/svg" width="${ICON_SIZE}" height="${ICON_SIZE}" viewBox="0 0 24 24"><path d="M5 3h2V1h3v2h4V1h3v2h2a3 3 0 0 1 3 3v2H2V6a3 3 0 0 1 3-3zM2 10h20v11a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3z" fill="#444"/></svg>`;
+
+function cardDate(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getUTCMonth() + 1)}/${pad(date.getUTCDate())}/${date.getUTCFullYear()}`;
+}
+
+// Turn the 1920x1080 photo from makePrint into the card VRChat expects for an uploaded print.
+export async function makePrintCard(
+  photo: string,
+  out: string,
+  caption: { note?: string; author: string; date: Date },
+): Promise<void> {
+  const layers: Array<{ input: Buffer; left: number; top: number }> = [];
+  const photoLayer = await sharp(photo).resize(PRINT_WIDTH, PRINT_HEIGHT, { fit: "fill" }).flatten({ background: WHITE }).toBuffer();
+  layers.push({ input: photoLayer, left: PHOTO_LEFT, top: PHOTO_TOP });
+
+  const note = caption.note ? shorten(caption.note, MAX_NOTE_CHARS) : "";
+  if (note) {
+    const text = await renderText(note, NOTE_FONT, 82, PRINT_WIDTH - 80);
+    layers.push({
+      input: text.data,
+      left: Math.round((CARD_WIDTH - text.info.width) / 2),
+      top: Math.max(PHOTO_TOP + PRINT_HEIGHT + 4, Math.round(NOTE_CENTRE_Y - text.info.height / 2)),
+    });
+  }
+
+  const iconTop = Math.round(CAPTION_CENTRE_Y - ICON_SIZE / 2);
+  const by = await renderText("Captured by", CAPTION_FONT, CAPTION_SIZE);
+  const author = await renderText(shorten(caption.author, MAX_AUTHOR_CHARS) || "Unknown", CAPTION_FONT, CAPTION_SIZE);
+  const date = await renderText(cardDate(caption.date), CAPTION_FONT, CAPTION_SIZE);
+  const textTop = (h: number) => Math.round(CAPTION_CENTRE_Y - h / 2);
+  let x = PHOTO_LEFT;
+  layers.push({ input: by.data, left: x, top: textTop(by.info.height) });
+  x += by.info.width + 14;
+  layers.push({ input: Buffer.from(PERSON_ICON), left: x, top: iconTop });
+  x += ICON_SIZE + 8;
+  layers.push({ input: author.data, left: x, top: textTop(author.info.height) });
+  const dateLeft = PHOTO_LEFT + PRINT_WIDTH - date.info.width;
+  layers.push({ input: date.data, left: dateLeft, top: textTop(date.info.height) });
+  layers.push({ input: Buffer.from(CALENDAR_ICON), left: dateLeft - ICON_SIZE - 8, top: iconTop });
+
+  const card = sharp({ create: { width: CARD_WIDTH, height: CARD_HEIGHT, channels: 3, background: WHITE } }).composite(layers);
+  await writePng(card, out);
 }
 
 const ProbeOutput = z.object({

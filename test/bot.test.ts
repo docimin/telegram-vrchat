@@ -309,8 +309,8 @@ describe("conversion flow", () => {
     const id = itemIdFrom(picker);
     await send(press(FRIEND, `k:${id}:print`, 600));
     const ask = last("editMessageText");
-    expect(String(ask.params.text)).toContain("16:9");
-    expect(buttons(ask)).toEqual([`p:${id}:fill`, `p:${id}:fit`, `x:${id}`]);
+    expect(String(ask.params.text)).toContain("white bars");
+    expect(buttons(ask)).toEqual([`p:${id}:fit`, `p:${id}:fill`, `x:${id}`]);
 
     await send(press(FRIEND, `p:${id}:fit`, 600));
     const doc = last("sendDocument");

@@ -89,6 +89,12 @@ export class VRChatClient {
   readonly cookies: Map<string, string>;
   private readonly base: string;
   private cachedUserId: string | undefined;
+  private cachedDisplayName: string | undefined;
+
+  // Known once currentUser() succeeded.
+  get displayName(): string | undefined {
+    return this.cachedDisplayName;
+  }
 
   constructor(
     private readonly userAgent: string,
@@ -178,6 +184,7 @@ export class VRChatClient {
     const parsed = CurrentUser.safeParse(await res.json());
     if (!parsed.success) return null;
     this.cachedUserId = parsed.data.id;
+    this.cachedDisplayName = parsed.data.displayName;
     return parsed.data;
   }
 

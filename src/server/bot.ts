@@ -168,7 +168,7 @@ export function createBot(deps: BotDeps): Bot<BotContext> {
       details.push(`${params.frames} frames at ${params.fps} fps`);
     }
     if (backgroundRemoved(item)) details.push("white background removed");
-    else if (params.transparent) details.push("transparent background kept");
+    else if (params.transparent && item.kind !== "print") details.push("transparent background kept");
     if (params.animationStyle) details.push(`effect: ${params.animationStyle}`);
     if (item.kind === "print" && params.note) details.push(`note: "${esc(params.note.slice(0, 200))}"`);
     const head = `<b>${label}</b>${details.length ? ` (${details.join(", ")})` : ""}`;
@@ -583,18 +583,17 @@ Keep the companion running whenever you want uploads to go through.`,
     }
     const input = join(item.dir, item.input_name);
     if (kind === "print" && !isPrintShaped(await aspectRatio(input))) {
-      const transparent = await hasTransparency(input);
       await ctx.answerCallbackQuery();
-      const question = transparent
-        ? "Prints are 16:9. Crop the picture to fill the print, or fit the whole picture and keep the transparent background around it?"
-        : "Prints are 16:9. Crop the photo to fill the print, or fit the whole photo on a blurred background?";
-      await ctx.editMessageText(question, {
-        reply_markup: new InlineKeyboard()
-          .text("Crop to fill", `p:${id}:fill`)
-          .text(transparent ? "Fit whole picture" : "Fit whole photo", `p:${id}:fit`)
-          .row()
-          .text("Discard", `x:${id}`),
-      });
+      await ctx.editMessageText(
+        "Prints are 16:9. Fit the whole picture with white bars on the sides (nothing gets cut off), or crop it to fill the print?",
+        {
+          reply_markup: new InlineKeyboard()
+            .text("Fit whole picture", `p:${id}:fit`)
+            .text("Crop to fill", `p:${id}:fill`)
+            .row()
+            .text("Discard", `x:${id}`),
+        },
+      );
       return;
     }
     await convertAndSend(ctx, item, kind === "sticker" ? "sticker" : kind === "emoji" ? "emoji" : "print", "fill");

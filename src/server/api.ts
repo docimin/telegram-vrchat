@@ -2,7 +2,8 @@ import { join } from "node:path";
 import { JobResult, PairRequest } from "../shared/protocol.ts";
 import { LOCAL_BUILDS, PLATFORMS, latestReleaseDownload } from "../shared/release.ts";
 import type { Config } from "./config.ts";
-import { type JobQueue, outputPath, previewExtension, toJob } from "./jobs.ts";
+import { type JobQueue, itemParams, outputPath, previewExtension, toJob } from "./jobs.ts";
+import { makePrintCard } from "./media.ts";
 import { logError } from "./log.ts";
 import { type DeviceRow, type Store, randomId } from "./store.ts";
 
@@ -106,12 +107,25 @@ export function startApi(deps: ApiDeps) {
       },
 
       "/api/jobs/:id/file": {
-        GET: (req) => {
+        GET: async (req) => {
           const device = authenticate(req);
           if (!device) return error(401, "Unknown device, pair again");
           const item = ownedItem(device, req.params.id);
           if (!item || item.status !== "uploading") return error(404, "No such job");
-          return new Response(Bun.file(outputPath(item)), { headers: { "content-type": "image/png" } });
+          if (item.kind !== "print") {
+            return new Response(Bun.file(outputPath(item)), { headers: { "content-type": "image/png" } });
+          }
+          // VRChat shows a print image as the whole card, so the companion uploads the finished card.
+          // The VRChat name comes from companions since 0.2.3; older ones get the Telegram name.
+          const params = itemParams(item);
+          const author = new URL(req.url).searchParams.get("author")?.slice(0, 64) || store.userById(item.user_id)?.name || "";
+          const card = join(item.dir, "card.png");
+          await makePrintCard(outputPath(item), card, {
+            note: params.note,
+            author,
+            date: params.takenAt ? new Date(params.takenAt) : new Date(item.taken_at),
+          });
+          return new Response(Bun.file(card), { headers: { "content-type": "image/png" } });
         },
       },
 

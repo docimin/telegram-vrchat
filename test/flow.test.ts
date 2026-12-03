@@ -17,6 +17,7 @@ interface Recorded {
   fields: Record<string, string>;
   fileName: string;
   fileBytes: number;
+  fileData: Uint8Array;
 }
 
 let dir = "";
@@ -64,11 +65,13 @@ async function record(req: Request, path: string, fileField: string): Promise<Re
   const fields: Record<string, string> = {};
   let fileName = "";
   let fileBytes = 0;
+  let fileData = new Uint8Array();
   for (const [key, value] of form.entries()) {
     if (typeof value === "string") fields[key] = value;
     else if (key === fileField) {
       fileName = value.name;
       fileBytes = value.size;
+      fileData = new Uint8Array(await value.arrayBuffer());
     }
   }
   const rec = {
@@ -78,6 +81,7 @@ async function record(req: Request, path: string, fileField: string): Promise<Re
     fields,
     fileName,
     fileBytes,
+    fileData,
   };
   uploads.push(rec);
   return rec;
@@ -329,6 +333,10 @@ describe("upload flow", () => {
     expect(rec?.path).toBe("/prints");
     expect(rec?.fields).toEqual({ timestamp: takenAt, note: "fun night" });
     expect(rec?.fileName).toBe("print.png");
+    // VRChat shows a print image as the whole card, so the companion uploads the finished card.
+    const card = await sharp(Buffer.from(rec?.fileData ?? new Uint8Array())).metadata();
+    expect([card.width, card.height]).toEqual([2048, 1440]);
+    expect(await Bun.file(join(print.dir, "card.png")).exists()).toBe(true);
   });
 
   test("expired VRChat session requeues the job and notifies", async () => {

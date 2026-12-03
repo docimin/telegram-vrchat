@@ -84,7 +84,7 @@ export async function processJob(job: Job, server: ServerClient, vrchat: VRChatC
       const full = await fullInventory(job, pool, server, vrchat, false);
       if (full) return full;
     }
-    const file = await server.file(job.id);
+    const file = await server.file(job.id, vrchat.displayName);
     const fields = uploadFields(job);
     const vrchatId =
       job.kind === "print"
